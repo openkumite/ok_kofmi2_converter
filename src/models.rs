@@ -302,8 +302,19 @@ pub fn slim(disc: &Disc, n: usize, side: u32) -> Result<(Vec<u8>, Vec<Value>)> {
     Ok((glb.finish(), clips))
 }
 
-/// The clumps of a pak in one file, each under a node of its own; animations move the clump with as many bones, looked for
-/// in the order of the file (the game's code knows which).
+/// The share of the bones that start an animation about where they are at rest: of the models with as many bones, it is
+/// for the one that has most.
+fn alike(c: &Clump, a: &rw::Anim) -> f32 {
+    let near = |(b, t): &(usize, &rw::Track)| {
+        let rest = c.bone_frame(*b).map_or([0.; 3], |f| [12, 13, 14].map(|i| c.frames[f].matrix[i]));
+        let len = |v: [f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        t.pos.first().is_some_and(|p| len([0, 1, 2].map(|i| p[i] - rest[i])) <= 1. + 0.3 * len(rest))
+    };
+    a.tracks.iter().enumerate().filter(near).count() as f32 / a.tracks.len().max(1) as f32
+}
+
+/// The clumps of a pak in one file, each under a node of its own; animations move the clump with as many bones in
+/// about the same places, looked for in the order of the file (the game's code knows which).
 fn scene(glb: &mut Glb, blocks: &BTreeMap<usize, Vec<u8>>, name: &str, pics: &Pictures) -> Result<(usize, Vec<Value>)> {
     let root = glb.node(json!({"name": name, "scale": [0.01, 0.01, 0.01]}), None);
     let mut models = Vec::new();
@@ -320,11 +331,14 @@ fn scene(glb: &mut Glb, blocks: &BTreeMap<usize, Vec<u8>>, name: &str, pics: &Pi
     let mut next = 0;
     for (&i, b) in blocks.iter().filter(|b| rw::kind(b.1) == 0x1b) {
         let a = rw::anim(b).with_context(|| format!("animation {i}"))?;
-        let fits = |m: &(usize, Clump, Vec<Option<usize>>, bool)| m.1.bones.len() == a.tracks.len();
+        let scores: Vec<_> =
+            models.iter().map(|m| if m.1.bones.len() == a.tracks.len() { alike(&m.1, &a) } else { 0. }).collect();
+        let best = scores.iter().copied().fold(0.5, f32::max);
+        let free = |m: &usize| scores[*m] >= best - 0.1 && !models[*m].3;
         let pick = (next..models.len())
-            .find(|&m| fits(&models[m]) && !models[m].3)
-            .or_else(|| (0..models.len()).find(|&m| fits(&models[m]) && !models[m].3))
-            .or_else(|| (0..models.len()).find(|&m| fits(&models[m])));
+            .find(free)
+            .or_else(|| (0..models.len()).find(free))
+            .or_else(|| (0..models.len()).find(|&m| scores[m] >= best - 0.1));
         let Some(m) = pick else {
             clips.push(json!({"animation": i, "bones": a.tracks.len()}));
             continue;
@@ -417,4 +431,25 @@ pub fn things(disc: &Disc, file: &str, shared: &Pictures, out: &dyn Vfs) -> Resu
     let path = format!("vfx/{id}.glb");
     out.write(&path, &glb.finish())?;
     Ok(Some(json!({"kind": kind, "name": name, "file": path, "models": models, "clips": clips, "missing": missing})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_animation_is_told_by_where_its_bones_are() {
+        let model = |x: [f32; 2]| {
+            let frame = |(i, x): (usize, f32)| {
+                let mut matrix = [0.; 16];
+                matrix[12] = x;
+                rw::Frame { name: String::new(), parent: None, matrix, id: Some(i as u32), tag: None }
+            };
+            let frames = x.into_iter().enumerate().map(frame).collect();
+            Clump { frames, bones: vec![0, 1], geometries: vec![], atomics: vec![] }
+        };
+        let track = |x| rw::Track { times: vec![0.], rot: vec![], pos: vec![[x, 0., 0.]] };
+        let a = rw::Anim { seconds: 1., tracks: vec![track(0.), track(36.)] };
+        assert_eq!([[0., 40.], [0., 900.], [-500., 0.]].map(|x| alike(&model(x), &a)), [1., 0.5, 0.]);
+    }
 }

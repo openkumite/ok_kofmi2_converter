@@ -44,7 +44,8 @@ Models are in metres, Y up. A fighter's GLB has every state of a weapon at once 
 - Moving textures (water, screens): the models name them, the data was not found.
 - Which hand or face shape a motion uses; the shapes are there as morph targets.
 - Motions made for the other skeleton size (how an opponent is thrown); `otherSkeleton` in the manifest counts them.
-- The names of motions: the disc has only numbers. Which arena animation moves which model is worked out from the number of bones.
+- The names of motions: the disc has only numbers. Which arena animation moves which model is worked out from the number of bones and where they are.
+- Where the program puts the loose things of arenas (curtains, statues, birds): they are at the middle, as in their files.
 
 ## Checks
 
