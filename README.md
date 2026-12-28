@@ -1,0 +1,52 @@
+# ok_kofmi2_converter
+
+Converts your own *King of Fighters: Maximum Impact 2* disc (PlayStation 2, Europe and Australia, SLES-54255) into standard files:
+fighters with their motions, arenas, effects, music, voices, sounds, pictures and movies, with an HTML5 viewer to look
+through them. It is one of the converters of [OpenKumite](https://github.com/openkumite/openkumite), an open-source 3D
+fighting game engine, and reads discs through [ok_converter_common](https://github.com/openkumite/ok_converter_common).
+
+> **Unofficial.** ok_kofmi2_converter is not affiliated with, endorsed or sponsored by SNK. The King of Fighters is a
+> trademark of SNK Corporation. This repository contains no game data: you need your own legally obtained disc, which
+> the converter reads on your computer. Do not ask for, or share, disc images or converted files.
+
+**OpenKumite cannot play this game yet**: the converter writes no pack for the engine, and the move lists and hit data
+are still to be decoded.
+
+## Usage
+
+    cargo build --release
+    target/release/kofmi2_convert convert "game.iso" out      # or a .chd, .bin/.cue, or a .zip or .7z with one
+    target/release/kofmi2_convert view out                    # then open http://127.0.0.1:8056/
+    python3 check.py out                                      # is every file there and sound?
+
+`--only characters,arenas,vfx,music,voices,sounds,pictures,movies` converts some kinds and keeps the rest. Movies need `ffmpeg`.
+
+| Folder | What |
+|---|---|
+| `characters/plNN_S.glb` | Fighter NN (hex) in costume S: skeleton, skin, hand and face shapes, motions (`motion_NNN`, `select`, cutscenes `plNN_demoAA_BB_C`) |
+| `characters/plNN_S/a..h/` | The pictures of the 8 colours. The GLB holds colour `a`; the others go in by name |
+| `characters/plNN_S_alt.glb` | Accessories of colours `g` and `h`, on the same skeleton |
+| `arenas/`, `vfx/` | GLB with the disc's own baked light (unlit) and animations |
+| `music/`, `voices/j`, `voices/u`, `sounds/` | Ogg Vorbis; music has `LOOPSTART` and `LOOPLENGTH` tags |
+| `pictures/` | PNG; equal pictures of several languages are stored once |
+| `movies/` | MP4 |
+| `manifest.json` | All of it, with names, lengths, loops and sprite cells |
+
+Models are in metres, Y up. A fighter's GLB has every state of a weapon at once (Billy's whole and split staff, Fio's six weapons, drawn and sheathed swords): hide what you do not need. The page shows one by default, chosen by the parts' names; "Parts" switches them.
+
+## Not converted
+
+- Move lists, hit data and the computer's tactics (`cmd`, `dat`, `cpu`).
+- When and where the game shows each part of an effect: the models, pictures and flipbook cells are there, the assembled effect is not.
+- Moving textures (water, screens): the models name them, the data was not found.
+- Which hand or face shape a motion uses; the shapes are there as morph targets.
+- Motions made for the other skeleton size (how an opponent is thrown); `otherSkeleton` in the manifest counts them.
+- The names of motions: the disc has only numbers. Which arena animation moves which model is worked out from the number of bones.
+
+## Checks
+
+`sh check.sh` runs formatting, clippy, the tests and `cargo deny`; the git hooks (cargo-husky) and CI run it.
+
+## License
+
+MIT ([LICENSE](LICENSE)). `viewer/vendor` is three.js, MIT ([its licence](viewer/vendor/LICENSE)).
