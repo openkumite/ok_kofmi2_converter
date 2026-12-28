@@ -1,16 +1,8 @@
-//! `kofmi2_convert convert DISC OUT [--only KINDS]`, `kofmi2_convert view OUT` and `kofmi2_convert dump DISC OUT FILTER` (README.md).
-mod archive;
-mod glb;
-mod lz;
-mod media;
-mod models;
-mod rw;
-mod server;
-mod texture;
-
+//! `kofmi2_convert convert DISC OUT [--only KINDS]`, `kofmi2_convert pack DISC OUT [--skip music]`, `kofmi2_convert view OUT` and `kofmi2_convert dump DISC OUT FILTER` (README.md).
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use ok_converter_common::io::{StdFs, Vfs, print_line};
+use ok_converter_common::io::{Ctx, StdFs, Vfs, print_line};
+use ok_kofmi2_converter::{archive, media, models, pack, server};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -31,6 +23,14 @@ enum Cmd {
         /// Only these: characters, arenas, vfx, music, voices, sounds, pictures, movies (comma-separated)
         #[arg(long, value_delimiter = ',')]
         only: Vec<String>,
+    },
+    /// Write the pack that OpenKumite's pak is made of to OUT
+    Pack {
+        disc: PathBuf,
+        out: PathBuf,
+        /// Leave these out: music (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        skip: Vec<String>,
     },
     /// Serve OUT to this computer's browser
     View {
@@ -182,6 +182,13 @@ fn dump(disc: &Path, dir: &Path, filter: &str) -> Result<()> {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Convert { disc, out, only } => convert(&disc, &out, &only),
+        Cmd::Pack { disc, out, skip } => {
+            std::fs::create_dir_all(&out)?;
+            let disc = ok_converter_common::disc::Disc::open_path_in(&disc, &out, &print_line)?;
+            let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let ctx = Ctx { out: &StdFs(out), jobs, log: &print_line };
+            pack::convert(&ctx, disc.data()?, &skip.iter().map(String::as_str).collect::<Vec<_>>())
+        }
         Cmd::View { out, port } => server::run(&out, port),
         Cmd::Dump { disc, out, filter } => dump(&disc, &out, &filter),
     }

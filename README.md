@@ -9,14 +9,15 @@ fighting game engine, and reads discs through [ok_converter_common](https://gith
 > trademark of SNK Corporation. This repository contains no game data: you need your own legally obtained disc, which
 > the converter reads on your computer. Do not ask for, or share, disc images or converted files.
 
-**OpenKumite cannot play this game yet**: the converter writes no pack for the engine, and the move lists and hit data
-are still to be decoded.
+To play it in OpenKumite, use [ok_kofmi2_pak_builder](https://github.com/openkumite/ok_kofmi2_pak_builder), which takes
+this converter's pack (`src/pack.rs`).
 
 ## Usage
 
     cargo build --release
     target/release/kofmi2_convert convert "game.iso" out      # or a .chd, .bin/.cue, or a .zip or .7z with one
     target/release/kofmi2_convert view out                    # then open http://127.0.0.1:8056/
+    target/release/kofmi2_convert pack "game.iso" pack        # what OpenKumite's pak is made of; --skip music
     python3 check.py out                                      # is every file there and sound?
 
 `--only characters,arenas,vfx,music,voices,sounds,pictures,movies` converts some kinds and keeps the rest. Movies need `ffmpeg`.
@@ -36,7 +37,9 @@ Models are in metres, Y up. A fighter's GLB has every state of a weapon at once 
 
 ## Not converted
 
-- Move lists, hit data and the computer's tactics (`cmd`, `dat`, `cpu`).
+- The computer's tactics (`cpu`). Commands, hits and move timing are decoded (`src/moves.rs`) but only go in the pack; not
+  known of them: life and stun totals, how a projectile flies, what a grab does to the other fighter, and what a few commands
+  start (`unknown` in the pack's manifest).
 - When and where the game shows each part of an effect: the models, pictures and flipbook cells are there, the assembled effect is not.
 - Moving textures (water, screens): the models name them, the data was not found.
 - Which hand or face shape a motion uses; the shapes are there as morph targets.

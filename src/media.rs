@@ -6,26 +6,26 @@
 //! Sound banks are Sony's: block 0 the header, whose "Vagi" part (at the u32 at +0x30 of the file) lists the sounds as u32
 //! offset, u16 rate, u8 loops, u8; block 1 their PS-ADPCM.
 use crate::archive::{Disc, u16_at, u32_at};
+#[cfg(feature = "cli")]
 use crate::models::FIGHTERS;
 use crate::rw;
 use crate::texture;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use ok_converter_common::io::Vfs;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+#[cfg(feature = "cli")]
 use std::num::{NonZeroU8, NonZeroU32};
-use std::path::Path;
-use std::process::Command;
 use std::sync::Mutex;
 
-struct Pcm {
-    rate: u32,
-    channels: Vec<Vec<f32>>,
+pub struct Pcm {
+    pub rate: u32,
+    pub channels: Vec<Vec<f32>>,
     /// First sample and the one after the last of the part that repeats.
-    repeat: Option<(usize, usize)>,
+    pub repeat: Option<(usize, usize)>,
 }
 
-fn adx(d: &[u8]) -> Result<Pcm> {
+pub fn adx(d: &[u8]) -> Result<Pcm> {
     let be32 = |o: usize| u32_at(d, o).map(u32::swap_bytes);
     let be16 = |o: usize| u16_at(d, o).map(u16::swap_bytes);
     ensure!(d.starts_with(&[0x80, 0]) && d.get(4..7) == Some(&[3, 18, 4]), "not ADX");
@@ -86,6 +86,7 @@ fn spu(d: &[u8]) -> Vec<f32> {
     out
 }
 
+#[cfg(feature = "cli")]
 /// Writes Ogg Vorbis; the length in seconds.
 fn ogg(out: &dyn Vfs, file: &str, p: &Pcm, title: &str) -> Result<f32> {
     let n = p.channels[0].len();
@@ -108,6 +109,7 @@ fn ogg(out: &dyn Vfs, file: &str, p: &Pcm, title: &str) -> Result<f32> {
     Ok(n as f32 / p.rate as f32)
 }
 
+#[cfg(feature = "cli")]
 pub fn music(disc: &Disc, file: &str, out: &dyn Vfs) -> Result<Value> {
     let p = adx(&disc.read("BGM_J", file)?)?;
     let id = file.trim_end_matches(".adx");
@@ -120,10 +122,12 @@ pub fn music(disc: &Disc, file: &str, out: &dyn Vfs) -> Result<Value> {
     Ok(info)
 }
 
+#[cfg(feature = "cli")]
 fn fighter(hex: &str) -> Option<&'static str> {
     FIGHTERS.get(usize::from_str_radix(hex, 16).ok()?).copied()
 }
 
+#[cfg(feature = "cli")]
 pub fn voice(disc: &Disc, language: &str, file: &str, out: &dyn Vfs) -> Result<Value> {
     let p = adx(&disc.read(&format!("VOICE_{language}"), file)?)?;
     let id = file.trim_end_matches(".adx");
@@ -133,9 +137,8 @@ pub fn voice(disc: &Disc, language: &str, file: &str, out: &dyn Vfs) -> Result<V
     Ok(json!({"who": who, "name": id, "language": language, "file": path, "seconds": seconds}))
 }
 
-/// A bank of ALL.AFS ("se_..."): one Ogg for each sound.
-pub fn bank(disc: &Disc, file: &str, out: &dyn Vfs) -> Result<Value> {
-    let id = file.trim_end_matches(".pak");
+/// The sounds of a bank of ALL.AFS ("se_...") by their numbers; empty places are left out.
+pub fn bank_sounds(disc: &Disc, file: &str) -> Result<Vec<(usize, Pcm)>> {
     let blocks = disc.pak("ALL", file)?.blocks;
     let (h, body) = (blocks.get(&0).context("no header")?, blocks.get(&1).context("no sounds")?);
     ensure!(h.starts_with(b"IECSsreV"), "not a sound bank");
@@ -150,11 +153,20 @@ pub fn bank(disc: &Disc, file: &str, out: &dyn Vfs) -> Result<Value> {
         let o = list + o as usize;
         let (at, rate) = (u32_at(h, o)? as usize, u16_at(h, o + 4)? as u32);
         let samples = spu(body.get(at..).context("sound outside its bank")?);
-        if samples.len() <= 28 {
-            continue; // an empty place
+        if samples.len() > 28 {
+            sounds.push((i, Pcm { rate, channels: vec![samples], repeat: None }));
         }
+    }
+    Ok(sounds)
+}
+
+/// A bank of ALL.AFS: one Ogg for each sound.
+#[cfg(feature = "cli")]
+pub fn bank(disc: &Disc, file: &str, out: &dyn Vfs) -> Result<Value> {
+    let id = file.trim_end_matches(".pak");
+    let mut sounds = Vec::new();
+    for (i, p) in bank_sounds(disc, file)? {
         let path = format!("sounds/{id}/{i:03}.ogg");
-        let p = Pcm { rate, channels: vec![samples], repeat: None };
         sounds.push(json!({"file": path, "seconds": ogg(out, &path, &p, &format!("{id} {i}"))?}));
     }
     let language = if id.ends_with("_u") {
@@ -220,24 +232,26 @@ pub fn sheet(disc: &Disc, file: &str, out: &dyn Vfs, written: &Written) -> Resul
     Ok(Some(json!({"kind": kind, "name": id, "files": files, "sprites": sprites})))
 }
 
+#[cfg(feature = "cli")]
 pub const MOVIES: [(&str, &str); 3] =
     [("KOF_OP.SFD", "Opening"), ("STAFF.SFD", "Staff roll"), ("IGN_LOGO.SFD", "Publisher's logo")];
 
+#[cfg(feature = "cli")]
 /// CRI Sofdec is an MPEG stream with ADX sound: ffmpeg reads it as it is.
-pub fn movie(disc: &Disc, n: usize, dir: &Path) -> Result<Value> {
+pub fn movie(disc: &Disc, n: usize, dir: &std::path::Path) -> Result<Value> {
     let (file, name) = MOVIES[n];
     let path = format!("movies/{}.mp4", file.trim_end_matches(".SFD").to_lowercase());
     let (to, raw) = (dir.join(&path), dir.join(format!("{file}.tmp")));
     std::fs::create_dir_all(dir.join("movies"))?;
     std::fs::write(&raw, disc.file(file)?)?;
-    let mut ff = Command::new("ffmpeg");
+    let mut ff = std::process::Command::new("ffmpeg");
     ff.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "mpeg", "-i"]).arg(&raw);
     ff.args(["-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"]);
     let r = ff.args(["-movflags", "+faststart"]).arg(&to).output();
     std::fs::remove_file(&raw)?;
     let r = r.context("ffmpeg is needed for the movies (brew install ffmpeg)")?;
     if !r.status.success() {
-        bail!("ffmpeg: {}", String::from_utf8_lossy(&r.stderr));
+        anyhow::bail!("ffmpeg: {}", String::from_utf8_lossy(&r.stderr));
     }
     Ok(json!({"name": name, "file": path}))
 }

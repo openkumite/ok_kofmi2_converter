@@ -12,6 +12,8 @@ fmt() {
 lint() {
     step clippy
     cargo clippy --workspace --all-targets --release -q -- -D warnings
+    # as OpenKumite's pak builder uses it: no C, no threads of its own
+    cargo clippy --lib --no-default-features --release -q -- -D warnings
 }
 tests() {
     step test

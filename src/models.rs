@@ -56,8 +56,10 @@ fn pictures(d: &[u8]) -> Result<Pictures> {
 }
 
 /// A fighter's skeleton in the first costume, to tell whose a cutscene's motion is.
+#[cfg(feature = "cli")]
 pub struct Bones(Vec<[f32; 3]>);
 
+#[cfg(feature = "cli")]
 pub fn bones(disc: &Disc, n: usize) -> Result<Bones> {
     let c = rw::clump(&disc.pak("PLAYER", &format!("pl{n:02x}_1p_dff.pak"))?.blocks[&0])?;
     Ok(Bones(
@@ -68,6 +70,7 @@ pub fn bones(disc: &Disc, n: usize) -> Result<Bones> {
 }
 
 /// How far the middle bone is from where this skeleton has it (cm).
+#[cfg(feature = "cli")]
 fn misfit(b: &Bones, a: &Anim) -> f32 {
     if b.0.len() != a.tracks.len() {
         return f32::INFINITY;
@@ -84,6 +87,7 @@ fn misfit(b: &Bones, a: &Anim) -> f32 {
 
 /// The motions of the cutscenes: for each fighter, (name, motion). A scene has no word on who is in it but the bones' lengths;
 /// `plNN_demo` scenes prefer fighter NN, whose double may have the same bones.
+#[cfg(feature = "cli")]
 pub fn cutscenes(disc: &Disc, bones: &[Bones]) -> (Vec<Vec<(String, Anim)>>, usize) {
     use rayon::prelude::*;
     let found: Vec<(Option<usize>, String, Anim)> = disc
@@ -158,31 +162,25 @@ fn dress<'a>(
     (0..body.bones.len()).map(|b| Ok(body.bone_frame(b).and_then(|f| nodes[f]))).collect()
 }
 
-/// Costume `side` (1 or 2) of fighter n: characters/plNN_S.glb in the first colour and the colours' pictures in
-/// characters/plNN_S/<colour>/. The last two colours wear other accessories, whose pictures only they have:
-/// characters/plNN_S_alt.glb has the same skeleton with these.
-pub fn fighter(disc: &Disc, n: usize, side: u32, scenes: &[(String, Anim)], out: &dyn Vfs) -> Result<Value> {
-    let (code, id) = (format!("pl{n:02x}"), format!("pl{n:02x}_{side}"));
-    let model = disc.pak("PLAYER", &format!("{code}_{side}p_dff.pak"))?.blocks;
-    let body = rw::clump(&model[&0])?;
-    let mut colours = Vec::new();
-    for c in COLOURS {
-        let pak = disc.pak("PLAYER", &format!("{code}_{side}p{c}_txd.pak"))?;
-        colours.push(pictures(pak.blocks.get(&0).context("no pictures")?)?);
-    }
-    let (first, last) = (&colours[0], &colours[6]);
-    let usual = pieces(disc, &format!("{code}_{side}p_00itm.pak"))?;
-    let other = pieces(disc, &format!("{code}_{side}p_01itm.pak"))?;
-    let plain = |g: &Geometry| g.materials.iter().all(|m| m.texture.is_empty() || first.contains_key(&m.texture));
-
-    let mut glb = Glb::default();
-    let bones = dress(&mut glb, &id, &body, usual.iter(), first, plain)?;
-
+/// Adds the staff of Billy and Lilly, the motions of costume `side` of fighter n and those of `scenes`: name and frames of
+/// each, and how many are for another skeleton (how an opponent with the other number of bones is thrown, things).
+#[allow(clippy::too_many_arguments)]
+fn moving(
+    disc: &Disc,
+    glb: &mut Glb,
+    n: usize,
+    side: u32,
+    model: &BTreeMap<usize, Vec<u8>>,
+    bones: &[Option<usize>],
+    pics: &Pictures,
+    scenes: &[(String, Anim)],
+) -> Result<(Vec<Value>, usize)> {
+    let code = format!("pl{n:02x}");
     // blocks 1 to 3 are the body's shapes for hits, shadow and distance; the staff of Billy and Lilly follows
     let mut staff = None;
     for b in model.range(4..).map(|b| b.1).filter(|b| rw::kind(b) == 0x10) {
         let c = rw::clump(b)?;
-        let nodes = glb.clump(&c, 0, 0, "staff_", first, |_| true)?;
+        let nodes = glb.clump(&c, 0, 0, "staff_", pics, |_| true)?;
         staff = Some((0..c.bones.len()).map(|b| nodes[c.bone_frame(b)?]).collect::<Vec<_>>());
     }
 
@@ -203,11 +201,10 @@ pub fn fighter(disc: &Disc, n: usize, side: u32, scenes: &[(String, Anim)], out:
     named.extend(select.iter().map(|a| ("select".into(), a, None)));
     named.extend(scenes.iter().map(|(name, a)| (name.clone(), a, None)));
     let mut clips = Vec::new();
-    // how an opponent with the other number of bones is thrown, and the motions of things
     let mut foreign = 0;
     for (name, a, thing) in named {
         if a.tracks.len() == bones.len() {
-            let mut parts = vec![(a, &bones[..])];
+            let mut parts = vec![(a, bones)];
             if let (Some(s), Some(t)) = (&staff, thing)
                 && s.len() == t.tracks.len()
             {
@@ -219,6 +216,30 @@ pub fn fighter(disc: &Disc, n: usize, side: u32, scenes: &[(String, Anim)], out:
             foreign += 1;
         }
     }
+    Ok((clips, foreign))
+}
+
+/// Costume `side` (1 or 2) of fighter n: characters/plNN_S.glb in the first colour and the colours' pictures in
+/// characters/plNN_S/<colour>/. The last two colours wear other accessories, whose pictures only they have:
+/// characters/plNN_S_alt.glb has the same skeleton with these.
+pub fn fighter(disc: &Disc, n: usize, side: u32, scenes: &[(String, Anim)], out: &dyn Vfs) -> Result<Value> {
+    let (code, id) = (format!("pl{n:02x}"), format!("pl{n:02x}_{side}"));
+    let model = disc.pak("PLAYER", &format!("{code}_{side}p_dff.pak"))?.blocks;
+    let body = rw::clump(&model[&0])?;
+    let mut colours = Vec::new();
+    for c in COLOURS {
+        let pak = disc.pak("PLAYER", &format!("{code}_{side}p{c}_txd.pak"))?;
+        colours.push(pictures(pak.blocks.get(&0).context("no pictures")?)?);
+    }
+    let (first, last) = (&colours[0], &colours[6]);
+    let usual = pieces(disc, &format!("{code}_{side}p_00itm.pak"))?;
+    let other = pieces(disc, &format!("{code}_{side}p_01itm.pak"))?;
+    let plain = |g: &Geometry| g.materials.iter().all(|m| m.texture.is_empty() || first.contains_key(&m.texture));
+
+    let mut glb = Glb::default();
+    let bones = dress(&mut glb, &id, &body, usual.iter(), first, plain)?;
+
+    let (clips, foreign) = moving(disc, &mut glb, n, side, &model, &bones, first, scenes)?;
     let missing = std::mem::take(&mut glb.missing);
     out.write(&format!("characters/{id}.glb"), &glb.finish())?;
     let mut info = json!({
@@ -247,6 +268,38 @@ pub fn fighter(disc: &Disc, n: usize, side: u32, scenes: &[(String, Anim)], out:
     }
     info["colours"] = json!(list);
     Ok(info)
+}
+
+/// The weapons that a fighter does not have in the hand from the start, by the names of their parts.
+fn spare(name: &str) -> bool {
+    let name = name.trim_end_matches("Shape");
+    let end = |list: &[&str]| list.iter().any(|e| name.ends_with(e));
+    let sword = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    name.starts_with("W_")
+        || end(&["boB_R", "boB_L", "bi_boL", "lk_armsL", "ougm"])
+        || (name.len() - sword.len() < 2 && (sword.ends_with("swoadR") || sword.ends_with("swoadL")))
+}
+
+/// Costume `side` of fighter n for a fight: its first colour, without spare weapons, morph targets and cutscenes. The file
+/// and its clips.
+pub fn slim(disc: &Disc, n: usize, side: u32) -> Result<(Vec<u8>, Vec<Value>)> {
+    let (code, id) = (format!("pl{n:02x}"), format!("pl{n:02x}_{side}"));
+    let model = disc.pak("PLAYER", &format!("{code}_{side}p_dff.pak"))?.blocks;
+    let trim = |c: &mut Clump| {
+        c.geometries.iter_mut().for_each(|g| g.morphs.clear());
+        c.atomics.retain(|&(_, g)| !spare(&c.geometries[g].name));
+    };
+    let mut body = rw::clump(model.get(&0).context("no body")?)?;
+    trim(&mut body);
+    let pak = disc.pak("PLAYER", &format!("{code}_{side}pa_txd.pak"))?;
+    let pics = pictures(pak.blocks.get(&0).context("no pictures")?)?;
+    let mut items = pieces(disc, &format!("{code}_{side}p_00itm.pak"))?;
+    items.iter_mut().for_each(|p| trim(&mut p.clump));
+    let plain = |g: &Geometry| g.materials.iter().all(|m| m.texture.is_empty() || pics.contains_key(&m.texture));
+    let mut glb = Glb::default();
+    let bones = dress(&mut glb, &id, &body, items.iter(), &pics, plain)?;
+    let (clips, _) = moving(disc, &mut glb, n, side, &model, &bones, &pics, &[])?;
+    Ok((glb.finish(), clips))
 }
 
 /// The clumps of a pak in one file, each under a node of its own; animations move the clump with as many bones, looked for
