@@ -4,7 +4,7 @@
 //! frequency, u8 version, u8 flags (all big-endian). A block: u16 scale, 32 four-bit samples; the channels take turns.
 //!
 //! Sound banks are Sony's: block 0 the header, whose "Vagi" part (at the u32 at +0x30 of the file) lists the sounds as u32
-//! offset, u16 rate, u8 loops, u8; block 1 their PS-ADPCM.
+//! offset, u16 rate, u8 loops, u8; block 1 their PS-ADPCM. What scripts play are the sequences of block 2 (`cues`).
 use crate::archive::{Disc, u16_at, u32_at};
 #[cfg(feature = "cli")]
 use crate::models::FIGHTERS;
@@ -64,11 +64,15 @@ pub fn adx(d: &[u8]) -> Result<Pcm> {
     Ok(Pcm { rate, channels, repeat })
 }
 
-/// 16-byte frames: shift and filter, flags (bit 0: the last), 28 four-bit samples.
-fn spu(d: &[u8]) -> Vec<f32> {
+/// 16-byte frames: shift and filter, flags (bit 0: the last, bits 0 and 1: go back to the one with bit 2), 28 four-bit samples.
+/// The samples, and where the part that repeats begins.
+fn spu(d: &[u8]) -> (Vec<f32>, Option<usize>) {
     const F: [[i32; 2]; 5] = [[0, 0], [60, 0], [115, -52], [98, -55], [122, -60]];
-    let (mut out, mut last) = (Vec::new(), [0i32; 2]);
+    let (mut out, mut last, mut start, mut again) = (Vec::new(), [0i32; 2], 0, false);
     for f in d.as_chunks::<16>().0 {
+        if f[1] & 4 != 0 {
+            start = out.len();
+        }
         if f[1] == 7 {
             break; // the silent frame after the end
         }
@@ -80,10 +84,11 @@ fn spu(d: &[u8]) -> Vec<f32> {
             out.push(v as f32 / 32768.0);
         }
         if f[1] & 1 != 0 {
+            again = f[1] & 2 != 0;
             break;
         }
     }
-    out
+    (out, again.then_some(start))
 }
 
 #[cfg(feature = "cli")]
@@ -152,12 +157,179 @@ pub fn bank_sounds(disc: &Disc, file: &str) -> Result<Vec<(usize, Pcm)>> {
         }
         let o = list + o as usize;
         let (at, rate) = (u32_at(h, o)? as usize, u16_at(h, o + 4)? as u32);
-        let samples = spu(body.get(at..).context("sound outside its bank")?);
+        let (samples, start) = spu(body.get(at..).context("sound outside its bank")?);
         if samples.len() > 28 {
-            sounds.push((i, Pcm { rate, channels: vec![samples], repeat: None }));
+            let repeat = start.map(|s| (s, samples.len()));
+            sounds.push((i, Pcm { rate, channels: vec![samples], repeat }));
         }
     }
     Ok(sounds)
+}
+
+/// The rate of what `cues` mixes.
+const MIXED: u32 = 32000;
+/// How long a sound that repeats goes on when nothing ends it, in milliseconds.
+const HELD: u32 = 1500;
+
+/// One note of a sequence: when it starts, its sound and loudness, when it is let go, and when it starts to fade and for
+/// how long. All in milliseconds.
+#[derive(Debug, PartialEq)]
+struct Note {
+    at: u32,
+    key: [u8; 2],
+    velocity: u8,
+    off: Option<u32>,
+    fade: Option<(u32, u32)>,
+    /// The same of its pitch, and by how many cents.
+    slide: Option<(u32, u32, i16)>,
+}
+
+/// A sequence: u32 where its events are, u8 volume, u8 pan, u16, u32 size, u32. An event: how many milliseconds after the one
+/// before (seven bits a byte, the highest first), then 0x90 program, note, velocity: on; 0xa0 the same: off; 0xb0 program,
+/// note, what, how long, to what: 7 is the volume and 12 the pan (a byte), 14 and 15 the pitch (i16, cents); 0xff the end.
+fn sequence(d: &[u8]) -> Result<(u8, Vec<Note>)> {
+    let volume = *d.get(4).context("a sequence outside its bank")?;
+    let (mut at, mut now) = (u32_at(d, 0)? as usize, 0);
+    let mut notes: Vec<Note> = Vec::new();
+    let next = |at: &mut usize| -> Result<u8> {
+        *at += 1;
+        d.get(*at - 1).copied().context("a sequence without an end")
+    };
+    let number = |at: &mut usize| -> Result<u32> {
+        let mut v = 0u32;
+        loop {
+            let b = next(at)?;
+            v = v << 7 | u32::from(b & 127);
+            if b < 128 {
+                return Ok(v);
+            }
+        }
+    };
+    loop {
+        now += number(&mut at)?;
+        let kind = next(&mut at)?;
+        if kind == 0xff {
+            return Ok((volume, notes));
+        }
+        let key = [next(&mut at)?, next(&mut at)?];
+        let what = next(&mut at)?;
+        let open = notes.iter_mut().rev().find(|n| n.key == key && n.off.is_none());
+        match kind {
+            0x90 => notes.push(Note { at: now, key, velocity: what, off: None, fade: None, slide: None }),
+            0xa0 => open.into_iter().for_each(|n| n.off = Some(now)),
+            0xb0 => {
+                let time = number(&mut at)?;
+                match (what, open) {
+                    (14 | 15, open) => {
+                        let to = i16::from_le_bytes([next(&mut at)?, next(&mut at)?]);
+                        open.into_iter().for_each(|n| n.slide = Some((now, time, to)));
+                    }
+                    (_, open) => {
+                        if let (0, 7, Some(n)) = (next(&mut at)?, what, open) {
+                            n.fade = Some((now, time));
+                        }
+                    }
+                }
+            }
+            _ => anyhow::bail!("an event {kind:#x} in a sequence"),
+        }
+    }
+}
+
+/// What the scripts play of a bank: every sequence, by its set and its number there, mixed down.
+/// Block 2 lists the sets from +0x50 on, a set its sequences. A program of the header's "Sset" part is a list of notes, 50
+/// bytes each: u16 sound, u8, u8 volume, u8 pan, i8 half tones.
+pub fn cues(disc: &Disc, file: &str) -> Result<Vec<([u8; 2], Pcm)>> {
+    const BASE: usize = 0x30;
+    let blocks = disc.pak("ALL", file)?.blocks;
+    let (h, d) = (blocks.get(&0).context("no header")?, blocks.get(&2).context("no sequences")?);
+    ensure!(d.get(BASE..BASE + 8) == Some(b"IECSqseS"), "not a list of sequences");
+    let sounds: HashMap<usize, Pcm> = bank_sounds(disc, file)?.into_iter().collect();
+    let programs = u32_at(h, 0x34)? as usize;
+    ensure!(h.get(programs..programs + 8) == Some(b"IECSbteS"), "the bank has no programs");
+    let voice = |[program, note]: [u8; 2]| -> Result<Option<(&Pcm, f32, f32)>> {
+        if u32::from(program) > u32_at(h, programs + 0x14)? {
+            return Ok(None);
+        }
+        let from = u32_at(h, programs + 0x18 + 4 * program as usize)?;
+        let Some(p) = (from != u32::MAX).then(|| programs + from as usize).and_then(|o| h.get(o..)) else {
+            return Ok(None);
+        };
+        let start = u32_at(p, 0)? as usize;
+        let Some(k) = p.get(5).and_then(|first| note.checked_sub(*first)).filter(|_| p.get(6) >= Some(&note)) else {
+            return Ok(None);
+        };
+        let e = p.get(start + 50 * k as usize..).and_then(|e| e.get(..50)).context("a note outside its program")?;
+        let pitch = (f32::from(e[5] as i8) / 12.).exp2();
+        Ok(sounds.get(&(u16_at(e, 0)? as usize)).map(|s| (s, f32::from(e[3]) / 127., pitch)))
+    };
+    let mut out = Vec::new();
+    for set in 0..=u32_at(d, BASE + 12)? as usize {
+        let from = u32_at(d, 0x50 + 4 * set)?;
+        if from == u32::MAX {
+            continue;
+        }
+        let from = BASE + from as usize;
+        let list = from + u32_at(d, from + 4)? as usize;
+        for n in 0..=u32_at(d, from)? as usize {
+            let at = u32_at(d, list + 4 * n)?;
+            if at == u32::MAX {
+                continue;
+            }
+            let bytes = d.get(BASE + at as usize..).context("a sequence outside its bank")?;
+            let (volume, notes) = sequence(bytes).with_context(|| format!("sequence {n} of set {set}"))?;
+            let mut mix: Vec<f32> = Vec::new();
+            for note in notes {
+                let Some((sound, gain, pitch)) = voice(note.key)? else { continue };
+                let gain = gain * f32::from(note.velocity) / 127. * f32::from(volume) / 127.;
+                blend(&mut mix, &note, sound, gain, pitch);
+            }
+            if !mix.is_empty() {
+                out.push(([set as u8, n as u8], Pcm { rate: MIXED, channels: vec![mix], repeat: None }));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Adds one note to a mix.
+fn blend(mix: &mut Vec<f32>, note: &Note, sound: &Pcm, gain: f32, pitch: f32) {
+    let ticks = |ms: u32| ms as usize * MIXED as usize / 1000;
+    let samples = &sound.channels[0];
+    let step = f64::from(sound.rate) * f64::from(pitch) / f64::from(MIXED);
+    let start = ticks(note.at);
+    let once = (samples.len() as f64 / step) as usize;
+    let faded = note.fade.map(|(at, long)| at + long);
+    let last = note.off.or(faded).map(|t| t.saturating_sub(note.at));
+    let long = match (sound.repeat, last) {
+        (Some(_), t) => ticks(t.unwrap_or(HELD)),
+        (None, Some(t)) => ticks(t).min(once),
+        (None, None) => once,
+    };
+    // what is cut off goes quiet softly
+    let soft = if long < once || sound.repeat.is_some() { ticks(if last.is_some() { 20 } else { 400 }) } else { 0 };
+    mix.resize(mix.len().max(start + long), 0.);
+    let mut along = 0f64;
+    for (i, out) in mix[start..start + long].iter_mut().enumerate() {
+        let mut at = along;
+        let bent = note.slide.map_or(1., |(from, time, cents)| {
+            let gone = (start + i).saturating_sub(ticks(from)) as f64 / ticks(time).max(1) as f64;
+            (f64::from(cents) / 1200. * gone.min(1.)).exp2()
+        });
+        along += step * bent;
+        if let Some((a, b)) = sound.repeat.filter(|r| at >= r.1 as f64 && r.1 > r.0) {
+            at = a as f64 + (at - a as f64) % (b - a) as f64;
+        }
+        let (k, part) = (at as usize, at.fract() as f32);
+        let a = samples.get(k).copied().unwrap_or(0.);
+        let b = samples.get(k + 1).copied().unwrap_or(a);
+        let mut level = ((long - i) as f32 / soft.max(1) as f32).min(1.);
+        if let Some((from, time)) = note.fade {
+            let gone = (start + i).saturating_sub(ticks(from)) as f32 / ticks(time).max(1) as f32;
+            level *= (1. - gone).max(0.);
+        }
+        *out += (a + (b - a) * part) * gain * level;
+    }
 }
 
 /// A bank of ALL.AFS: one Ogg for each sound.
@@ -281,7 +453,43 @@ mod tests {
         let mut d = vec![8u8, 1];
         d.extend([0xf1; 14]);
         d.extend([0x1c; 16]);
-        let s = spu(&d);
+        let (s, again) = spu(&d);
         assert_eq!((s.len(), s[0] * 32768.0, s[1] * 32768.0), (28, 16.0, -16.0)); // stops at the end flag
+        assert_eq!(again, None);
+        (d[1], d[17]) = (0, 4);
+        d.extend([0x1c, 3]);
+        d.extend([0; 14]);
+        assert_eq!((spu(&d).0.len(), spu(&d).1), (84, Some(28)));
+    }
+
+    #[test]
+    fn sequences() {
+        let mut d = vec![16, 0, 0, 0, 100, 64, 0, 0];
+        d.resize(16, 0);
+        // two notes, the second after 200 ms and faded to nothing over 500 from 300 on; the first let go at 300 too
+        d.extend([
+            0, 0x90, 0, 5, 110, 0x81, 0x48, 0x90, 0, 6, 90, 0x64, 0xb0, 0, 6, 7, 0x83, 0x74, 0, 0, 0xa0, 0, 5, 0,
+        ]);
+        let note = |at, n, velocity| Note { at, key: [0, n], velocity, off: None, fade: None, slide: None };
+        let (first, second) = (note(0, 5, 110), note(200, 6, 90));
+        let whole = vec![Note { off: Some(300), ..first }, Note { fade: Some((300, 500)), ..second }];
+        assert!(sequence(&d).is_err());
+        d.extend([0, 0xb0, 0, 5, 14, 50, 0xb0, 4, 0, 0xff]);
+        assert_eq!(sequence(&d).unwrap(), (100, whole));
+    }
+
+    #[test]
+    fn notes_are_mixed_at_their_pitch_and_cut_where_they_end() {
+        let sound = |repeat| Pcm { rate: MIXED / 2, channels: vec![vec![0.5; 160]], repeat };
+        let note = |off| Note { at: 10, key: [0, 0], velocity: 127, off, fade: None, slide: None };
+        let mix = |note: &Note, sound: &Pcm| {
+            let mut m = vec![];
+            blend(&mut m, note, sound, 1., 2.);
+            m
+        };
+        // twice as high it lasts as long as at its own rate
+        let once = mix(&note(None), &sound(None));
+        assert_eq!((once.len(), once[319], once[320]), (320 + 160, 0., 0.5));
+        assert_eq!(mix(&note(Some(110)), &sound(Some((0, 160)))).len(), 320 + 3200);
     }
 }

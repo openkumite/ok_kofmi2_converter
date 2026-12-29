@@ -2,31 +2,35 @@
 //!
 //! ```text
 //! manifest.json                    {"pack": "kofmi2", "format": FORMAT, "source": {"image", "disc", "release"}, "skipped",
-//!                                  "fighters": [{"name", "costumes": [{"file", "clips": [[name, frames]..], and the
-//!                                  cloth and balls of profile.rs}..], "body" (profile.rs), and the commands and
-//!                                  motions of moves.rs}..],
+//!                                  "fighters": [{"name", "costumes": [{"file", what models::slim says, and the cloth and
+//!                                  balls of profile.rs}..], "body" (profile.rs), and the commands, blows and motions
+//!                                  of moves.rs}..],
 //!                                  "arenas": [{"id", "file", "clips"..}], "pictures": [{"name", "file"}],
+//!                                  "effects": {"files": {"effect" or "efNN..": [picture..]}, "cells": {picture: [[left, top,
+//!                                  width, height]..] in parts of it}},
 //!                                  "music": [{"name", "file", "seconds", "loop" ([from, to] in seconds, or null)}]}
 //! assets/kofmi2/fighters/plNN_S.glb   fighter NN (hex) in costume S, its first colour, with its motions (models.rs)
 //! assets/kofmi2/arenas/stNN[b].glb
 //! assets/kofmi2/pictures/NAME.png     of the menus and the fight
 //! assets/kofmi2/music/NAME.flac
-//! assets/kofmi2/sounds/com_NN.flac    the common sounds, plXX_NN.flac fighter XX's own, by the numbers scripts use
+//! assets/kofmi2/sounds/com_SSNN.flac  the common sounds, plXX_SSNN.flac fighter XX's own, by the numbers scripts use (hex: the
+//!                                     set, which one)
+//! assets/kofmi2/vfx/NAME.glb          the models of the common effects and of a fighter's; NAME.png their pictures
 //! ```
 //!
-//! shortcut: only the first of the 8 colours, and no effects (their timing is not decoded); add them when the game draws them.
+//! shortcut: only the first of the 8 colours; add the others when the game lets one choose.
 use crate::archive::Disc;
-use crate::media::{adx, bank_sounds};
+use crate::media::{adx, cues};
 use crate::{models, moves, profile, rw, texture};
 use anyhow::{Context, Result, anyhow, ensure};
 use ok_converter_common::io::{Ctx, DiscFile, Sub, Vfs};
 use ok_converter_common::psx::{Pcm, flac};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 pub const KIND: &str = "kofmi2";
 /// What a conversion can leave out (`skip`), and about how many bytes it is.
 pub const OPTIONAL: [(&str, u64); 1] = [("music", 220_000_000)];
@@ -100,6 +104,39 @@ fn pictures(disc: &Disc, file: &str, wanted: &[&str], out: &dyn Vfs) -> Result<V
     Ok(list)
 }
 
+/// The models of the fighters' effects and the common ones, and their pictures with the cells on them.
+fn effects(disc: &Disc, jobs: usize, out: &dyn Vfs) -> Result<Value> {
+    // "ef00ky.pak": fighter 0's
+    let own =
+        |n: &str| n.strip_prefix("ef").is_some_and(|n| n.get(..2).is_some_and(|n| u8::from_str_radix(n, 16).is_ok()));
+    let files: Vec<&str> =
+        disc.names("ALL").into_iter().filter(|n| *n == "effect.pak" || (own(n) && n.len() == 10)).collect();
+    let shared = &models::shared(disc)?;
+    let all = each(jobs, &files, |file| {
+        let id = file.trim_end_matches(".pak");
+        models::things(disc, file, shared, out).with_context(|| id.to_string())?;
+        let mut names = Vec::new();
+        for b in disc.pak("ALL", file)?.blocks.values().filter(|b| rw::kind(b) == 0x16) {
+            for p in texture::dictionary(b)? {
+                out.write(&format!("vfx/{}.png", p.name), &p.png()?)?;
+                names.push(p.name);
+            }
+        }
+        Ok((id.to_string(), json!(names)))
+    })?;
+    let mut cells = BTreeMap::new();
+    for b in disc.pak("ALL", "effect.pak")?.blocks.values().filter(|b| b.starts_with(b"UVDB")) {
+        for s in texture::sprites(b)? {
+            let name = s["picture"].as_str().unwrap_or_default().to_string();
+            let Some(p) = shared.get(&name) else { continue };
+            let size = if s["pixels"] == true { [p.width as f64, p.height as f64] } else { [1., 1.] };
+            let part = |r: &Value| [0, 1, 2, 3].map(|i| r[i].as_f64().unwrap_or(0.) / size[i % 2]);
+            cells.insert(name, json!(s["rects"].as_array().context("no cells")?.iter().map(part).collect::<Vec<_>>()));
+        }
+    }
+    Ok(json!({"files": all.into_iter().collect::<BTreeMap<_, _>>(), "cells": cells}))
+}
+
 /// Writes the pack of the disc whose data track is `src`, in place of an earlier one, without the parts `skip` names.
 pub fn convert(ctx: &Ctx, src: &dyn DiscFile, skip: &[&str]) -> Result<()> {
     if let Some(s) = skip.iter().find(|s| !OPTIONAL.iter().any(|o| o.0 == **s)) {
@@ -123,19 +160,19 @@ pub fn convert(ctx: &Ctx, src: &dyn DiscFile, skip: &[&str]) -> Result<()> {
     let both: Vec<(usize, u32)> = (0..models::FIGHTERS.len()).flat_map(|n| [(n, 1), (n, 2)]).collect();
     let costumes = each(ctx.jobs, &both, |&(n, side)| {
         let file = format!("fighters/pl{n:02x}_{side}.glb");
-        let (glb, clips) = models::slim(disc, n, side).with_context(|| file.clone())?;
+        let (glb, mut about) = models::slim(disc, n, side).with_context(|| file.clone())?;
         out.write(&file, &glb)?;
         let (cloth, balls) = profile::cloth(program, n, side - 1)?;
-        Ok(json!({"file": format!("{KIND}/{file}"), "clips": clips, "cloth": cloth, "balls": balls}))
+        about["file"] = json!(format!("{KIND}/{file}"));
+        (about["cloth"], about["balls"]) = (json!(cloth), json!(balls));
+        Ok(about)
     })?;
     let numbers: Vec<usize> = (0..models::FIGHTERS.len()).collect();
     let fighters = each(ctx.jobs, &numbers, |&n| {
-        let mut v = moves::fighter(disc, program, n).with_context(|| models::FIGHTERS[n])?;
         let clips = costumes[2 * n]["clips"].as_array().context("no clips")?;
-        if let Some(list) = v["commands"].as_array_mut() {
-            // a few start a motion of another skeleton
-            list.retain(|c| clips.iter().any(|k| k[0] == format!("motion_{:03}", c["motion"].as_u64().unwrap_or(0))));
-        }
+        let motion = |c: &Value| Some((c[0].as_str()?.strip_prefix("motion_")?.parse().ok()?, c[2] == true));
+        let other: BTreeMap<usize, bool> = clips.iter().filter_map(motion).collect();
+        let mut v = moves::fighter(disc, program, n, &other, models::large(n)).with_context(|| models::FIGHTERS[n])?;
         v["body"] = profile::body(program, n)?;
         v["name"] = json!(models::FIGHTERS[n]);
         v["costumes"] = json!(costumes[2 * n..2 * n + 2]);
@@ -155,13 +192,18 @@ pub fn convert(ctx: &Ctx, src: &dyn DiscFile, skip: &[&str]) -> Result<()> {
         .collect();
     ensure!(banks.iter().map(|b| &b.0).collect::<HashSet<_>>().len() == banks.len(), "two sound banks of a fighter");
     let sounds = each(ctx.jobs, &banks, |(who, file)| {
-        let all = bank_sounds(disc, file).with_context(|| file.to_string())?;
-        for (i, p) in &all {
-            out.write(&format!("sounds/{who}_{i:02}.flac"), &sound(p)?)?;
+        let mut all = cues(disc, file).with_context(|| file.to_string())?;
+        // later sets are for the menus, the minigames and the arenas
+        all.retain(|(at, _)| if who == "com" { at[0] <= 0x0c || (0x50..=0x52).contains(&at[0]) } else { at[0] < 2 });
+        for ([set, n], p) in &all {
+            let set = if who == "com" { set | 0x80 } else { *set };
+            out.write(&format!("sounds/{who}_{set:02x}{n:02x}.flac"), &sound(p)?)?;
         }
         Ok(all.len())
     })?;
     ctx.log(&format!("sounds: {}", sounds.iter().sum::<usize>()));
+
+    let effects = effects(disc, ctx.jobs, out)?;
 
     let shown: Vec<Value> = PICTURES
         .iter()
@@ -184,7 +226,7 @@ pub fn convert(ctx: &Ctx, src: &dyn DiscFile, skip: &[&str]) -> Result<()> {
     // last: a pack with a manifest is a whole one
     let manifest = json!({
         "pack": KIND, "format": FORMAT, "source": {"image": src.name(), "disc": "SLES-54255", "release": "Europe"},
-        "fighters": fighters, "arenas": arenas, "pictures": shown, "music": songs, "skipped": skip,
+        "fighters": fighters, "arenas": arenas, "pictures": shown, "effects": effects, "music": songs, "skipped": skip,
     });
     ctx.out.write("manifest.json", &serde_json::to_vec(&manifest)?)
 }

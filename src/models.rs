@@ -3,7 +3,7 @@ use crate::archive::Disc;
 use crate::glb::{Glb, Pictures};
 use crate::rw::{self, Anim, Clump, Geometry};
 use crate::texture;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use ok_converter_common::io::Vfs;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -163,7 +163,8 @@ fn dress<'a>(
 }
 
 /// Adds the staff of Billy and Lilly, the motions of costume `side` of fighter n and those of `scenes`: name and frames of
-/// each, and how many are for another skeleton (how an opponent with the other number of bones is thrown, things).
+/// each, and how many are left out for another skeleton (how an opponent with the other number of bones is thrown, things).
+/// `other`: the bones of a skeleton of the other size, which gets the opponents' motions; those have a third item, true.
 #[allow(clippy::too_many_arguments)]
 fn moving(
     disc: &Disc,
@@ -174,6 +175,7 @@ fn moving(
     bones: &[Option<usize>],
     pics: &Pictures,
     scenes: &[(String, Anim)],
+    other: &[Option<usize>],
 ) -> Result<(Vec<Value>, usize)> {
     let code = format!("pl{n:02x}");
     // blocks 1 to 3 are the body's shapes for hits, shadow and distance; the staff of Billy and Lilly follows
@@ -212,6 +214,9 @@ fn moving(
             }
             glb.animation(&name, &parts);
             clips.push(json!([name, (a.seconds * 60.0).round()]));
+        } else if a.tracks.len() == other.len() {
+            glb.animation(&name, &[(a, other)]);
+            clips.push(json!([name, (a.seconds * 60.0).round(), true]));
         } else {
             foreign += 1;
         }
@@ -239,7 +244,7 @@ pub fn fighter(disc: &Disc, n: usize, side: u32, scenes: &[(String, Anim)], out:
     let mut glb = Glb::default();
     let bones = dress(&mut glb, &id, &body, usual.iter(), first, plain)?;
 
-    let (clips, foreign) = moving(disc, &mut glb, n, side, &model, &bones, first, scenes)?;
+    let (clips, foreign) = moving(disc, &mut glb, n, side, &model, &bones, first, scenes, &[])?;
     let missing = std::mem::take(&mut glb.missing);
     out.write(&format!("characters/{id}.glb"), &glb.finish())?;
     let mut info = json!({
@@ -280,9 +285,15 @@ fn spare(name: &str) -> bool {
         || (name.len() - sword.len() < 2 && (sword.ends_with("swoadR") || sword.ends_with("swoadL")))
 }
 
+/// Those with the larger of the two skeletons.
+pub fn large(n: usize) -> bool {
+    [1, 19, 24].contains(&n)
+}
+
 /// Costume `side` of fighter n for a fight: its first colour, without spare weapons, morph targets and cutscenes. The file
-/// and its clips.
-pub fn slim(disc: &Disc, n: usize, side: u32) -> Result<(Vec<u8>, Vec<Value>)> {
+/// and `{"clips": [[name, frames, for a skeleton of the other size]..], "bones": [node..], "other": [node..] (that skeleton's),
+/// "frame"}`, the last for whom motions of throws are chosen: 0 a man, 1 a woman, 2 a large one.
+pub fn slim(disc: &Disc, n: usize, side: u32) -> Result<(Vec<u8>, Value)> {
     let (code, id) = (format!("pl{n:02x}"), format!("pl{n:02x}_{side}"));
     let model = disc.pak("PLAYER", &format!("{code}_{side}p_dff.pak"))?.blocks;
     let trim = |c: &mut Clump| {
@@ -298,8 +309,16 @@ pub fn slim(disc: &Disc, n: usize, side: u32) -> Result<(Vec<u8>, Vec<Value>)> {
     let plain = |g: &Geometry| g.materials.iter().all(|m| m.texture.is_empty() || pics.contains_key(&m.texture));
     let mut glb = Glb::default();
     let bones = dress(&mut glb, &id, &body, items.iter(), &pics, plain)?;
-    let (clips, _) = moving(disc, &mut glb, n, side, &model, &bones, &pics, &[])?;
-    Ok((glb.finish(), clips))
+    ensure!(large(n) == (body.bones.len() == 50), "a skeleton of {} bones", body.bones.len());
+    let double = disc.pak("PLAYER", if large(n) { "pl00_1p_dff.pak" } else { "pl01_1p_dff.pak" })?.blocks;
+    let double = rw::clump(double.get(&0).context("no body")?)?;
+    let nodes = glb.clump(&double, 0, 0, "other_", &pics, |_| false)?;
+    let other: Vec<Option<usize>> = (0..double.bones.len()).map(|b| nodes[double.bone_frame(b)?]).collect();
+    let (clips, _) = moving(disc, &mut glb, n, side, &model, &bones, &pics, &[], &other)?;
+    // a woman's upper arm is 22 cm long, a man's 28
+    let arm = body.bone_frame(11).map_or(0., |f| body.frames[f].matrix[12]);
+    let frame = if large(n) { 2 } else { u8::from(arm < 25.) };
+    Ok((glb.finish(), json!({"clips": clips, "bones": bones, "other": other, "frame": frame})))
 }
 
 /// The share of the bones that start an animation about where they are at rest: of the models with as many bones, it is
