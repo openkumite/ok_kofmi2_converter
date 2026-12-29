@@ -2,8 +2,9 @@
 //!
 //! ```text
 //! manifest.json                    {"pack": "kofmi2", "format": FORMAT, "source": {"image", "disc", "release"}, "skipped",
-//!                                  "fighters": [{"name", "costumes": [{"file", "clips": [[name, frames]..]}..], and the
-//!                                  commands and motions of moves.rs}..],
+//!                                  "fighters": [{"name", "costumes": [{"file", "clips": [[name, frames]..], and the
+//!                                  cloth and balls of profile.rs}..], "body" (profile.rs), and the commands and
+//!                                  motions of moves.rs}..],
 //!                                  "arenas": [{"id", "file", "clips"..}], "pictures": [{"name", "file"}],
 //!                                  "music": [{"name", "file", "seconds", "loop" ([from, to] in seconds, or null)}]}
 //! assets/kofmi2/fighters/plNN_S.glb   fighter NN (hex) in costume S, its first colour, with its motions (models.rs)
@@ -16,7 +17,7 @@
 //! shortcut: only the first of the 8 colours, and no effects (their timing is not decoded); add them when the game draws them.
 use crate::archive::Disc;
 use crate::media::{adx, bank_sounds};
-use crate::{models, moves, rw, texture};
+use crate::{models, moves, profile, rw, texture};
 use anyhow::{Context, Result, anyhow, ensure};
 use ok_converter_common::io::{Ctx, DiscFile, Sub, Vfs};
 use ok_converter_common::psx::{Pcm, flac};
@@ -25,17 +26,19 @@ use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 pub const KIND: &str = "kofmi2";
 /// What a conversion can leave out (`skip`), and about how many bytes it is.
 pub const OPTIONAL: [(&str, u64); 1] = [("music", 220_000_000)];
 const PREFIX: &str = "assets/kofmi2";
 /// The menus' and the fight's pictures: a file of ALL.AFS and the names wanted from it (none: all).
-const PICTURES: [(&str, &[&str]); 5] = [
-    ("menu_m_chr_j.pak", &["m_chr004"]),
-    ("menu_m_sta_j.pak", &[]),
+const PICTURES: [(&str, &[&str]); 7] = [
+    ("menu_m_chr_e.pak", &[]),
+    ("menu_m_sta_e.pak", &[]),
+    ("menu_m_main_e.pak", &[]),
     ("menu_back_j.pak", &[]),
-    ("menu_g_anno_j.pak", &[]),
+    ("menu_g_meter1_e.pak", &[]),
+    ("menu_g_anno1_e.pak", &[]),
     ("pdemologo.pak", &[]),
 ];
 
@@ -122,7 +125,8 @@ pub fn convert(ctx: &Ctx, src: &dyn DiscFile, skip: &[&str]) -> Result<()> {
         let file = format!("fighters/pl{n:02x}_{side}.glb");
         let (glb, clips) = models::slim(disc, n, side).with_context(|| file.clone())?;
         out.write(&file, &glb)?;
-        Ok(json!({"file": format!("{KIND}/{file}"), "clips": clips}))
+        let (cloth, balls) = profile::cloth(program, n, side - 1)?;
+        Ok(json!({"file": format!("{KIND}/{file}"), "clips": clips, "cloth": cloth, "balls": balls}))
     })?;
     let numbers: Vec<usize> = (0..models::FIGHTERS.len()).collect();
     let fighters = each(ctx.jobs, &numbers, |&n| {
@@ -132,6 +136,7 @@ pub fn convert(ctx: &Ctx, src: &dyn DiscFile, skip: &[&str]) -> Result<()> {
             // a few start a motion of another skeleton
             list.retain(|c| clips.iter().any(|k| k[0] == format!("motion_{:03}", c["motion"].as_u64().unwrap_or(0))));
         }
+        v["body"] = profile::body(program, n)?;
         v["name"] = json!(models::FIGHTERS[n]);
         v["costumes"] = json!(costumes[2 * n..2 * n + 2]);
         Ok(v)

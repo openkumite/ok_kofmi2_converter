@@ -6,7 +6,7 @@
 //!   normal, 8 and up special, 20 super), u8, and the command it must follow (255: none; from 128 on: a state).
 //! - Block 1, how motion 225 + n hits, 18 bytes each: u8 how to guard (0 any way, 1 standing, 2 crouching), u8 where (0
 //!   head, 1 body, 2 legs), u8 reaction (0, 3, 6, 9: staggers of growing strength; from 18 on: falls), u8, u8, u8 damage,
-//!   4 bytes, u8 knock, ...
+//!   4 bytes, u8 knock, 2 bytes, u8 how much power it brings, ...
 //! - `plNN_cmd00.pak` block n, what happens in motion n: u16 frame, u16 count, u32 size, then `count` events: u16 length,
 //!   u8 kind, u8 phase (1 on, 255 during, 0 off), u16, u16, and the rest. Kinds: 2 a hit (u32 which limbs), 4 the hips' place
 //!   (f32 forward, side, up in cm), 10 a sound (the first u16: up to 0xff the fighter's own, from 0x100 the common ones),
@@ -22,11 +22,11 @@ use std::collections::{BTreeMap, BTreeSet};
 const FIRST: usize = 225;
 const PROGRAM: &str = "SLES_542.55";
 /// Where the program is in memory, less where it is in its file.
-const BASE: u32 = 0x100000 - 0x80;
+pub const BASE: u32 = 0x100000 - 0x80;
 /// Dash, backstep and high jump, which start every table (at every other word).
 const COMMON: [u32; 3] = [0x394760, 0x394290, 0x395c30];
 /// `jr ra`, the end of a function.
-const RETURN: u32 = 0x03e00008;
+pub const RETURN: u32 = 0x03e00008;
 
 /// The fighter of table `n`: the program was linked in the order of its files' names, letters before digits.
 fn owner(n: usize) -> usize {
@@ -57,6 +57,24 @@ impl Program {
         let tables =
             (0..words.len().saturating_sub(4)).filter(|&i| (0..3).all(|k| words[i + 2 * k] == COMMON[k])).collect();
         Program { words, tables }
+    }
+
+    #[cfg(test)]
+    pub fn of(words: &[u32]) -> Program {
+        Program { words: words.to_vec(), tables: vec![] }
+    }
+
+    /// The word at an address.
+    pub fn word(&self, at: u32) -> Result<u32> {
+        let i = at.checked_sub(BASE).filter(|i| i % 4 == 0).and_then(|i| self.words.get(i as usize / 4));
+        i.copied().with_context(|| format!("no word at {at:#x} of the program"))
+    }
+
+    /// How many stocks of power command `id` of fighter `who` costs.
+    fn cost(&self, who: usize, id: usize) -> u32 {
+        let table = (0..self.tables.len()).find(|&t| owner(t) == who).map(|t| self.tables[t]);
+        let condition = table.and_then(|t| self.words.get(t + 2 * id + 1));
+        condition.map_or(0, |&c| crate::profile::cost(self, c))
     }
 
     /// The motions that command `id` of fighter `who` starts, in the order of the code.
@@ -146,8 +164,8 @@ fn script(d: &[u8]) -> Result<Script> {
     Ok(s)
 }
 
-/// `{"commands": [{"id", "class", "after", "steps": [[direction, buttons, flags]..], "motion"}], "motions": {"225":
-/// {"guard", "part", "reaction", "damage", "knock", "hits": [[on, off, limbs]..], "path", "sounds", "effect", "open"}}}`.
+/// `{"commands": [{"id", "class", "after", "steps": [[direction, buttons, flags]..], "motion", "cost"}], "motions": {"225":
+/// {"guard", "part", "reaction", "damage", "knock", "power", "hits": [[on, off, limbs]..], "path", "sounds", "effect", "open"}}}`.
 /// Commands whose function names no motion that fighter `n` has are left out.
 pub fn fighter(disc: &Disc, program: &Program, n: usize) -> Result<Value> {
     let code = format!("pl{n:02x}");
@@ -165,7 +183,8 @@ pub fn fighter(disc: &Disc, program: &Program, n: usize) -> Result<Value> {
         .iter()
         .filter_map(|c| {
             let motion = motions[&c.id]?;
-            Some(json!({"id": c.id, "class": c.class, "after": c.after, "steps": c.steps, "motion": motion}))
+            let cost = program.cost(n, c.id as usize);
+            Some(json!({"id": c.id, "class": c.class, "after": c.after, "steps": c.steps, "motion": motion, "cost": cost}))
         })
         .collect();
     let mut about = Map::new();
@@ -173,7 +192,7 @@ pub fn fighter(disc: &Disc, program: &Program, n: usize) -> Result<Value> {
         let s = script(block).with_context(|| format!("{code} script {i}"))?;
         let mut m = json!({});
         if let Some(r) = i.checked_sub(FIRST).and_then(|k| hits.get(18 * k..18 * k + 18)) {
-            m = json!({"guard": r[0], "part": r[1], "reaction": r[2], "damage": r[5], "knock": r[10]});
+            m = json!({"guard": r[0], "part": r[1], "reaction": r[2], "damage": r[5], "knock": r[10], "power": r[13]});
         }
         if !s.hits.is_empty() {
             m["hits"] = json!(s.hits);
