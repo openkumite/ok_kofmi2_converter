@@ -10,6 +10,7 @@ pub mod media;
 pub mod models;
 pub mod moves;
 pub mod pack;
+pub mod profile;
 pub mod rw;
 #[cfg(feature = "cli")]
 pub mod server;

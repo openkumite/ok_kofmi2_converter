@@ -37,15 +37,16 @@ Models are in metres, Y up. A fighter's GLB has every state of a weapon at once 
 
 ## Not converted
 
-- The computer's tactics (`cpu`). Commands, hits and move timing are decoded (`src/moves.rs`) but only go in the pack; not
-  known of them: life and stun totals, how a projectile flies, what a grab does to the other fighter, and what a few commands
+- The computer's tactics (`cpu`). Commands, hits and move timing (`src/moves.rs`), and each
+  fighter's life, speed, jumps and hanging hair and clothes (`src/profile.rs`) are decoded but only go in the pack; not
+  known of them: stun totals, how a projectile flies, what a grab does to the other fighter, and what a few commands
   start (`unknown` in the pack's manifest).
 - When and where the game shows each part of an effect: the models, pictures and flipbook cells are there, the assembled effect is not.
 - Moving textures (water, screens): the models name them, the data was not found.
 - Which hand or face shape a motion uses; the shapes are there as morph targets.
 - Motions made for the other skeleton size (how an opponent is thrown); `otherSkeleton` in the manifest counts them.
 - The names of motions: the disc has only numbers. Which arena animation moves which model is worked out from the number of bones and where they are.
-- Where the program puts the loose things of arenas (curtains, statues, birds): they are at the middle, as in their files.
+- Where the program puts the loose things of arenas (pillars and walls that break, windmills): they are at the middle, as in their files.
 
 ## Checks
 
