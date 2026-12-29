@@ -162,6 +162,38 @@ fn dress<'a>(
     (0..body.bones.len()).map(|b| Ok(body.bone_frame(b).and_then(|f| nodes[f]))).collect()
 }
 
+type Matrix = [f32; 16];
+fn times(a: &Matrix, b: &Matrix) -> Matrix {
+    std::array::from_fn(|i| (0..4).map(|k| a[k * 4 + i % 4] * b[i / 4 * 4 + k]).sum())
+}
+fn matrix([x, y, z, w]: [f32; 4], p: [f32; 3]) -> Matrix {
+    let a = [1. - 2. * (y * y + z * z), 2. * (x * y + z * w), 2. * (x * z - y * w), 0.];
+    let b = [2. * (x * y - z * w), 1. - 2. * (x * x + z * z), 2. * (y * z + x * w), 0.];
+    let c = [2. * (x * z + y * w), 2. * (y * z - x * w), 1. - 2. * (x * x + y * y), 0.];
+    [a, b, c, [p[0], p[1], p[2], 1.]].concat().try_into().unwrap_or_default()
+}
+/// How a body lies at the end of a motion: whether on its back, and whether the head is ahead (along X) of the hips. None
+/// if it does not lie.
+fn lies(c: &Clump, a: &Anim) -> Option<[bool; 2]> {
+    let mut place: Vec<Matrix> = c.frames.iter().map(|f| f.matrix).collect();
+    for (b, t) in a.tracks.iter().enumerate() {
+        place[c.bone_frame(b)?] = matrix(*t.rot.last()?, *t.pos.last()?);
+    }
+    // (parents come first)
+    for (i, f) in c.frames.iter().enumerate() {
+        if let Some(p) = f.parent {
+            place[i] = times(&place[p], &place[i]);
+        }
+    }
+    let at = |end: &str| c.frames.iter().position(|f| f.name.ends_with(end)).map(|i| [12, 13, 14].map(|k| place[i][k]));
+    let (hips, head) = (at(" Pelvis")?, at(" Head")?);
+    let (left, right) = (at(" L UpperArm")?, at(" R UpperArm")?);
+    let up = [0, 1, 2].map(|k| head[k] - hips[k]);
+    // the height of the way from the right shoulder to the left one across the way to the head: where the chest looks
+    let chest = (left[2] - right[2]) * up[0] - (left[0] - right[0]) * up[2];
+    (hips[1] < 40. && up[1].abs() < 30.).then_some([chest > 0., up[0] > 0.])
+}
+
 /// Adds the staff of Billy and Lilly, the motions of costume `side` of fighter n and those of `scenes`: name and frames of
 /// each, and how many are left out for another skeleton (how an opponent with the other number of bones is thrown, things).
 /// `other`: the bones of a skeleton of the other size, which gets the opponents' motions; those have a third item, true.
@@ -176,7 +208,8 @@ fn moving(
     pics: &Pictures,
     scenes: &[(String, Anim)],
     other: &[Option<usize>],
-) -> Result<(Vec<Value>, usize)> {
+    bodies: &[&Clump],
+) -> Result<(Vec<Value>, Value, usize)> {
     let code = format!("pl{n:02x}");
     // blocks 1 to 3 are the body's shapes for hits, shadow and distance; the staff of Billy and Lilly follows
     let mut staff = None;
@@ -204,6 +237,11 @@ fn moving(
     named.extend(scenes.iter().map(|(name, a)| (name.clone(), a, None)));
     let mut clips = Vec::new();
     let mut foreign = 0;
+    let end = |(i, a): (&usize, &Anim)| {
+        let body = bodies.iter().find(|b| b.bones.len() == a.tracks.len())?;
+        Some((i.to_string(), json!(lies(body, a)?)))
+    };
+    let ends = motions.iter().filter_map(end).collect::<serde_json::Map<_, _>>();
     for (name, a, thing) in named {
         if a.tracks.len() == bones.len() {
             let mut parts = vec![(a, bones)];
@@ -221,7 +259,7 @@ fn moving(
             foreign += 1;
         }
     }
-    Ok((clips, foreign))
+    Ok((clips, ends.into(), foreign))
 }
 
 /// Costume `side` (1 or 2) of fighter n: characters/plNN_S.glb in the first colour and the colours' pictures in
@@ -244,7 +282,7 @@ pub fn fighter(disc: &Disc, n: usize, side: u32, scenes: &[(String, Anim)], out:
     let mut glb = Glb::default();
     let bones = dress(&mut glb, &id, &body, usual.iter(), first, plain)?;
 
-    let (clips, foreign) = moving(disc, &mut glb, n, side, &model, &bones, first, scenes, &[])?;
+    let (clips, _, foreign) = moving(disc, &mut glb, n, side, &model, &bones, first, scenes, &[], &[])?;
     let missing = std::mem::take(&mut glb.missing);
     out.write(&format!("characters/{id}.glb"), &glb.finish())?;
     let mut info = json!({
@@ -292,7 +330,8 @@ pub fn large(n: usize) -> bool {
 
 /// Costume `side` of fighter n for a fight: its first colour, without spare weapons, morph targets and cutscenes. The file
 /// and `{"clips": [[name, frames, for a skeleton of the other size]..], "bones": [node..], "other": [node..] (that skeleton's),
-/// "frame"}`, the last for whom motions of throws are chosen: 0 a man, 1 a woman, 2 a large one.
+/// "frame", "lies": {motion: [on the back, head ahead]} (those that end on the floor)}`, "frame" being for whom motions of
+/// throws are chosen: 0 a man, 1 a woman, 2 a large one.
 pub fn slim(disc: &Disc, n: usize, side: u32) -> Result<(Vec<u8>, Value)> {
     let (code, id) = (format!("pl{n:02x}"), format!("pl{n:02x}_{side}"));
     let model = disc.pak("PLAYER", &format!("{code}_{side}p_dff.pak"))?.blocks;
@@ -314,11 +353,12 @@ pub fn slim(disc: &Disc, n: usize, side: u32) -> Result<(Vec<u8>, Value)> {
     let double = rw::clump(double.get(&0).context("no body")?)?;
     let nodes = glb.clump(&double, 0, 0, "other_", &pics, |_| false)?;
     let other: Vec<Option<usize>> = (0..double.bones.len()).map(|b| nodes[double.bone_frame(b)?]).collect();
-    let (clips, _) = moving(disc, &mut glb, n, side, &model, &bones, &pics, &[], &other)?;
+    let bodies = [&body, &double];
+    let (clips, lies, _) = moving(disc, &mut glb, n, side, &model, &bones, &pics, &[], &other, &bodies)?;
     // a woman's upper arm is 22 cm long, a man's 28
     let arm = body.bone_frame(11).map_or(0., |f| body.frames[f].matrix[12]);
     let frame = if large(n) { 2 } else { u8::from(arm < 25.) };
-    Ok((glb.finish(), json!({"clips": clips, "bones": bones, "other": other, "frame": frame})))
+    Ok((glb.finish(), json!({"clips": clips, "bones": bones, "other": other, "frame": frame, "lies": lies})))
 }
 
 /// The share of the bones that start an animation about where they are at rest: of the models with as many bones, it is
@@ -455,6 +495,38 @@ pub fn things(disc: &Disc, file: &str, shared: &Pictures, out: &dyn Vfs) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_of_a_motion_tells_how_a_body_lies() {
+        let frame = |name: &str, parent, p: [f32; 3], id| rw::Frame {
+            name: name.into(),
+            parent,
+            matrix: matrix([0., 0., 0., 1.], p),
+            id: Some(id),
+            tag: None,
+        };
+        let c = Clump {
+            frames: vec![
+                frame("x Pelvis", None, [0.; 3], 1),
+                frame("x Head", Some(0), [0., 60., 0.], 2),
+                // it looks along X
+                frame("x L UpperArm", Some(0), [0., 45., -15.], 3),
+                frame("x R UpperArm", Some(0), [0., 45., 15.], 4),
+            ],
+            bones: vec![1],
+            geometries: vec![],
+            atomics: vec![],
+        };
+        let end = |rot: [f32; 4], high| Anim {
+            seconds: 1.,
+            tracks: vec![rw::Track { times: vec![0.], rot: vec![rot], pos: vec![[0., high, 0.]] }],
+        };
+        let h = 0.5f32.sqrt();
+        // a quarter round Z: back or forward
+        assert_eq!(lies(&c, &end([0., 0., h, h], 12.)), Some([true, false]));
+        assert_eq!(lies(&c, &end([0., 0., -h, h], 12.)), Some([false, true]));
+        assert_eq!(lies(&c, &end([0., 0., 0., 1.], 90.)), None);
+    }
 
     #[test]
     fn an_animation_is_told_by_where_its_bones_are() {
